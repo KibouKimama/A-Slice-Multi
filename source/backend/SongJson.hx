@@ -28,7 +28,7 @@ import hrk.Eseq;
 import haxe.Timer;
 import haxe.ds.Vector;
 #if cpp
-import sys.thread.Thread;
+import sys.thread.FixedThreadPool;
 import sys.thread.Lock;
 import sys.thread.Mutex;
 #end
@@ -98,19 +98,26 @@ class SongJson {
 		launched.resize(workerCount);
 		var completion:Lock = new Lock();
 		var mutex:Mutex = new Mutex();
+		var workerPool:FixedThreadPool = null;
+		try {
+			workerPool = new FixedThreadPool(workerCount);
+		}
+		catch (e:Dynamic) {
+			return parseSingle(str, false, started);
+		}
 
 		for (i in 0...workerCount) {
 			var workerIndex:Int = i;
 			var rangeStart:Int = chunks[i][0];
 			var rangeEnd:Int = chunks[i][1];
 			try {
-				Thread.create(function() {
+				workerPool.run(function() {
 					parseChunkWorker(str, rangeStart, rangeEnd, workerIndex, parsed, errors, mutex, completion);
 				});
 				launched[i] = true;
 			}
 			catch (e:Dynamic) {
-				errors[i] = "Worker startup failed: " + Std.string(e);
+				errors[i] = "Worker scheduling failed: " + Std.string(e);
 			}
 		}
 
@@ -128,6 +135,7 @@ class SongJson {
 		for (i in 0...workerCount)
 			if (launched[i]) completion.wait();
 
+		if (workerPool != null) workerPool.shutdown();
 		if (rootError != null) throw rootError;
 
 		var failed:Bool = false;
