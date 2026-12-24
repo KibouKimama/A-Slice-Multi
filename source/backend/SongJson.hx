@@ -27,6 +27,11 @@ package backend;
 import hrk.Eseq;
 import haxe.Timer;
 import haxe.ds.Vector;
+#if cpp
+import sys.thread.Thread;
+import sys.thread.Lock;
+import sys.thread.Mutex;
+#end
 
 /**
 	An implementation of JSON parser in Haxe.
@@ -36,6 +41,9 @@ import haxe.ds.Vector;
 
 	@see https://haxe.org/manual/std-Json-parsing.html
 **/
+#if cpp
+@:headerCode('#include <thread>')
+#end
 class SongJson {
 	/**
 		Parses given JSON-encoded `str` and returns the resulting object.
@@ -48,19 +56,355 @@ class SongJson {
 		If `str` is null, the result is unspecified.
 	**/
 	static public inline function parse(str:String):Dynamic {
-		return new SongJson(str).doParse();
+		return new SongJson(str, skipChart, log).doParse();
 	}
+
+	/** Parse metadata on the caller while independent notes sections use worker threads. */
+	public static function parseParallel(str:String, ?maxThreads:Int = 8):Dynamic {
+		var started:Float = Timer.stamp();
+		lastParseMode = "single";
+		lastParseWorkers = 1;
+		lastParseSections = 0;
+		lastParseChars = str == null ? 0 : str.length;
+
+		if (str == null) return new SongJson(str, skipChart, log).doParse();
+
+		#if cpp
+		if (skipChart || str.length < PARALLEL_MIN_CHART_SIZE || maxThreads < 2)
+			return parseSingle(str, skipChart, started);
+
+		var bounds:Array<Int> = findNotesArray(str);
+		if (bounds == null) return parseSingle(str, false, started);
+
+		var sections:Array<Array<Int>> = findArrayItems(str, bounds[0] + 1, bounds[1]);
+		lastParseSections = sections.length;
+		if (sections.length < 2) return parseSingle(str, false, started);
+
+		var cpuCount:Int = hardwareThreads();
+		if (cpuCount < 1) cpuCount = 2;
+		var workerLimit:Int = Std.int(Math.min(7, Math.min(maxThreads - 1, cpuCount - 1)));
+		var workerCount:Int = Std.int(Math.min(workerLimit, sections.length));
+		if (workerCount < 2) return parseSingle(str, false, started);
+
+		var chunks:Array<Array<Int>> = partitionItems(sections, workerCount);
+		workerCount = chunks.length;
+		if (workerCount < 2) return parseSingle(str, false, started);
+
+		var parsed:Array<Array<Dynamic>> = [];
+		parsed.resize(workerCount);
+		var errors:Array<String> = [];
+		errors.resize(workerCount);
+		var launched:Array<Bool> = [];
+		launched.resize(workerCount);
+		var completion:Lock = new Lock();
+		var mutex:Mutex = new Mutex();
+
+		for (i in 0...workerCount) {
+			var workerIndex:Int = i;
+			var rangeStart:Int = chunks[i][0];
+			var rangeEnd:Int = chunks[i][1];
+			try {
+				Thread.create(function() {
+					parseChunkWorker(str, rangeStart, rangeEnd, workerIndex, parsed, errors, mutex, completion);
+				});
+				launched[i] = true;
+			}
+			catch (e:Dynamic) {
+				errors[i] = "Worker startup failed: " + Std.string(e);
+			}
+		}
+
+		// Keep the large notes payload in the original immutable string.
+		var skeleton:String = str.substr(0, bounds[0]) + "[]" + str.substr(bounds[1] + 1);
+		var root:Dynamic = null;
+		var rootError:Dynamic = null;
+		try {
+			root = new SongJson(skeleton, false, false).doParse();
+		}
+		catch (e:Dynamic) {
+			rootError = e;
+		}
+
+		for (i in 0...workerCount)
+			if (launched[i]) completion.wait();
+
+		if (rootError != null) throw rootError;
+
+		var failed:Bool = false;
+		for (error in errors) if (error != null) failed = true;
+		if (!failed) {
+			var notes:Array<Dynamic> = [];
+			for (part in parsed) {
+				if (part == null) { failed = true; break; }
+				for (section in part) notes.push(section);
+			}
+			if (!failed && attachNotes(root, notes)) {
+				lastParseMode = "parallel";
+				lastParseWorkers = workerCount + 1;
+				lastParseMilliseconds = (Timer.stamp() - started) * 1000;
+				#if debug
+				trace("[ChartParser] parallel: " + lastParseSections + " sections, " + lastParseWorkers
+					+ " threads, " + lastParseChars + " chars, " + lastParseMilliseconds + " ms");
+				#end
+				return root;
+			}
+		}
+
+		// Retry the established parser if an uncommon layout cannot be chunked.
+		return parseSingle(str, false, started);
+		#else
+		return parseSingle(str, skipChart, started);
+		#end
+	}
+
+	public static var skipChart:Bool = false;
+	public static var log:Bool = true;
+	public static var lastParseMode:String = "single";
+	public static var lastParseWorkers:Int = 1;
+	public static var lastParseSections:Int = 0;
+	public static var lastParseChars:Int = 0;
+	public static var lastParseMilliseconds:Float = 0;
+	static inline var PARALLEL_MIN_CHART_SIZE:Int = 512 * 1024;
 
 	var str:String;
 	var pos:Int;
+	var limit:Int;
 	var time:Float = Timer.stamp();
-	public static var skipChart:Bool = false;
-	public static var log:Bool = true;
+	var skipNotes:Bool;
+	var showProgressOutput:Bool;
 
-	function new(str:String) {
+	function new(str:String, ?skipNotes:Bool = false, ?showProgressOutput:Bool = true, ?start:Int = 0, ?end:Int = -1) {
 		this.str = str;
-		this.pos = 0;
+		this.pos = start;
+		this.limit = end < 0 ? (str == null ? 0 : str.length) : end;
+		this.skipNotes = skipNotes;
+		this.showProgressOutput = showProgressOutput;
 		this.bracketMode = 0;
+	}
+
+	static function parseSingle(str:String, skipNotes:Bool, started:Float):Dynamic {
+		var parsed:Dynamic = new SongJson(str, skipNotes, log).doParse();
+		lastParseMode = "single";
+		lastParseWorkers = 1;
+		lastParseMilliseconds = (Timer.stamp() - started) * 1000;
+		return parsed;
+	}
+
+	#if cpp
+	@:functionCode('return std::thread::hardware_concurrency();')
+	static function hardwareThreads():Int {
+		return 2;
+	}
+
+	static function parseChunkWorker(source:String, start:Int, end:Int, index:Int,
+		parsed:Array<Array<Dynamic>>, errors:Array<String>, mutex:Mutex, completion:Lock):Void {
+		var result:Array<Dynamic> = null;
+		var error:String = null;
+		try {
+			result = parseArrayRange(source, start, end);
+		}
+		catch (e:Dynamic) {
+			error = Std.string(e);
+		}
+		mutex.acquire();
+		parsed[index] = result;
+		errors[index] = error;
+		mutex.release();
+		completion.release();
+	}
+
+	static function parseArrayRange(source:String, start:Int, end:Int):Array<Dynamic> {
+		return new SongJson(source, false, false, start, end).doParseArrayRange();
+	}
+
+	// Only the chart-root notes property or legacy song.notes is eligible.
+	static function findNotesArray(source:String):Array<Int> {
+		var objectKeys:Array<String> = [];
+		var pendingKeys:Array<String> = [];
+		var i:Int = 0;
+		while (i < source.length) {
+			var current:Int = StringTools.fastCodeAt(source, i);
+			if (current == '"'.code) {
+				var keyStart:Int = ++i;
+				var escaped:Bool = false;
+				while (i < source.length) {
+					var ch:Int = StringTools.fastCodeAt(source, i);
+					if (escaped) escaped = false;
+					else if (ch == '\\'.code) escaped = true;
+					else if (ch == '"'.code) break;
+					i++;
+				}
+				var keyEnd:Int = i;
+				i++;
+				var next:Int = i;
+				while (next < source.length && isJsonWhitespace(StringTools.fastCodeAt(source, next))) next++;
+				if (next < source.length && StringTools.fastCodeAt(source, next) == ':'.code && objectKeys.length > 0) {
+					var key:String = source.substr(keyStart, keyEnd - keyStart);
+					pendingKeys[pendingKeys.length - 1] = key;
+					var isChartNotes:Bool = key == "notes" &&
+						(objectKeys.length == 1 || (objectKeys.length == 2 && objectKeys[1] == "song"));
+					if (isChartNotes) {
+						next++;
+						while (next < source.length && isJsonWhitespace(StringTools.fastCodeAt(source, next))) next++;
+						if (next < source.length && StringTools.fastCodeAt(source, next) == '['.code) {
+							var close:Int = findArrayEnd(source, next);
+							if (close >= 0) return [next, close];
+						}
+					}
+				}
+				continue;
+			}
+			if (current == '{'.code) {
+				var childKey:String = null;
+				if (pendingKeys.length > 0) {
+					childKey = pendingKeys[pendingKeys.length - 1];
+					pendingKeys[pendingKeys.length - 1] = null;
+				}
+				objectKeys.push(childKey);
+				pendingKeys.push(null);
+			}
+			else if (current == '}'.code) {
+				if (objectKeys.length > 0) objectKeys.pop();
+				if (pendingKeys.length > 0) pendingKeys.pop();
+			}
+			i++;
+		}
+		return null;
+	}
+
+	static function findArrayEnd(source:String, open:Int):Int {
+		var depth:Int = 0;
+		var inString:Bool = false;
+		var escaped:Bool = false;
+		for (i in open...source.length) {
+			var ch:Int = StringTools.fastCodeAt(source, i);
+			if (inString) {
+				if (escaped) escaped = false;
+				else if (ch == '\\'.code) escaped = true;
+				else if (ch == '"'.code) inString = false;
+			}
+			else if (ch == '"'.code) inString = true;
+			else if (ch == '['.code) depth++;
+			else if (ch == ']'.code) {
+				depth--;
+				if (depth == 0) return i;
+				if (depth < 0) return -1;
+			}
+		}
+		return -1;
+	}
+
+	static function findArrayItems(source:String, start:Int, end:Int):Array<Array<Int>> {
+		var result:Array<Array<Int>> = [];
+		var itemStart:Int = -1;
+		var objectDepth:Int = 0;
+		var arrayDepth:Int = 0;
+		var inString:Bool = false;
+		var escaped:Bool = false;
+		var i:Int = start;
+		while (i < end) {
+			var ch:Int = StringTools.fastCodeAt(source, i);
+			if (inString) {
+				if (escaped) escaped = false;
+				else if (ch == '\\'.code) escaped = true;
+				else if (ch == '"'.code) inString = false;
+			}
+			else if (ch == '"'.code) {
+				if (itemStart < 0) itemStart = i;
+				inString = true;
+			}
+			else if (ch == '{'.code) {
+				if (itemStart < 0) itemStart = i;
+				objectDepth++;
+			}
+			else if (ch == '}'.code) objectDepth--;
+			else if (ch == '['.code) {
+				if (itemStart < 0) itemStart = i;
+				arrayDepth++;
+			}
+			else if (ch == ']'.code) arrayDepth--;
+			else if (ch == ','.code && objectDepth == 0 && arrayDepth == 0) {
+				if (itemStart >= 0) {
+					var itemEnd:Int = i;
+					while (itemEnd > itemStart && isJsonWhitespace(StringTools.fastCodeAt(source, itemEnd - 1))) itemEnd--;
+					if (itemEnd > itemStart) result.push([itemStart, itemEnd]);
+				}
+				itemStart = -1;
+			}
+			else if (itemStart < 0 && !isJsonWhitespace(ch)) itemStart = i;
+			if (objectDepth < 0 || arrayDepth < 0) return [];
+			i++;
+		}
+		if (itemStart >= 0) {
+			var itemEnd:Int = end;
+			while (itemEnd > itemStart && isJsonWhitespace(StringTools.fastCodeAt(source, itemEnd - 1))) itemEnd--;
+			if (itemEnd > itemStart) result.push([itemStart, itemEnd]);
+		}
+		return result;
+	}
+
+	static function partitionItems(items:Array<Array<Int>>, count:Int):Array<Array<Int>> {
+		var chunks:Array<Array<Int>> = [];
+		var chunkStart:Int = items[0][0];
+		var chunkEnd:Int = items[0][1];
+		var chunkSize:Int = chunkEnd - chunkStart;
+		var totalSize:Int = 0;
+		for (item in items) totalSize += item[1] - item[0];
+		var target:Float = totalSize / count;
+		for (i in 1...items.length) {
+			var remainingItems:Int = items.length - i;
+			var remainingChunks:Int = count - chunks.length - 1;
+			if (chunks.length < count - 1 && chunkSize >= target && remainingItems >= remainingChunks) {
+				chunks.push([chunkStart, chunkEnd]);
+				chunkStart = items[i][0];
+				chunkSize = 0;
+				var remainingSize:Int = 0;
+				for (j in i...items.length) remainingSize += items[j][1] - items[j][0];
+				target = remainingSize / (count - chunks.length);
+			}
+			chunkEnd = items[i][1];
+			chunkSize += items[i][1] - items[i][0];
+		}
+		chunks.push([chunkStart, chunkEnd]);
+		return chunks;
+	}
+
+	static function attachNotes(root:Dynamic, notes:Array<Dynamic>):Bool {
+		if (root == null) return false;
+		if (Reflect.hasField(root, "notes")) {
+			Reflect.setField(root, "notes", notes);
+			return true;
+		}
+		if (Reflect.hasField(root, "song")) {
+			var wrapped:Dynamic = Reflect.field(root, "song");
+			if (wrapped != null && Reflect.hasField(wrapped, "notes")) {
+				Reflect.setField(wrapped, "notes", notes);
+				return true;
+			}
+		}
+		return false;
+	}
+	#end
+
+	static inline function isJsonWhitespace(ch:Int):Bool {
+		return ch == ' '.code || ch == '\r'.code || ch == '\n'.code || ch == '\t'.code;
+	}
+
+	function doParseArrayRange():Array<Dynamic> {
+		var result:Array<Dynamic> = [];
+		var first:Bool = true;
+		while (true) {
+			while (pos < limit && isJsonWhitespace(StringTools.fastCodeAt(str, pos))) pos++;
+			if (pos >= limit) break;
+			if (!first) {
+				if (nextChar() != ','.code) throw "Expected comma between chart sections";
+				while (pos < limit && isJsonWhitespace(StringTools.fastCodeAt(str, pos))) pos++;
+				if (pos >= limit) throw "Unexpected end after chart section comma";
+			}
+			result.push(parseRec());
+			first = false;
+		}
+		return result;
 	}
 
 	var prepareSkipMode:Bool = false;
@@ -78,7 +422,7 @@ class SongJson {
 					invalidChar();
 			}
 		}
-		if (log) Sys.print("\n");
+		if (showProgressOutput) Sys.print("\n");
 		return result;
 	}
 	
@@ -179,7 +523,7 @@ class SongJson {
 								if (field != null || comma) invalidChar();
 								field = parseString();
 								// #if debug if (!skipMode) trace('field: $field'); #end
-								if (skipChart && field == "notes") prepareSkipMode = true;
+								if (skipNotes && field == "notes") prepareSkipMode = true;
 							default:
 								invalidChar();
 						}
@@ -256,16 +600,14 @@ class SongJson {
 
 	var progressTick:Int = 0;
 	function showProgress(force:Bool = false) {
-		// only pay the Timer.stamp() cost every 256th call; it was called per
-		// char in the object/array loops, which is hot for large charts
+		if (!showProgressOutput) return;
+		// Only sample the timer periodically; this method is called from parser loops.
 		if (!force && ((++progressTick & 255) != 0)) return;
 		if (force || Timer.stamp() - time > 0.01) {
-			if (log) {
-				if (ClientPrefs.data.numberFormat)
-					Eseq.p('${CoolUtil.formatMoney(pos)}/${CoolUtil.formatMoney(str.length)}');
-				else
-					Eseq.p('$pos/${str.length}');
-			}
+			if (ClientPrefs.data.numberFormat)
+				Eseq.p(CoolUtil.formatMoney(pos) + "/" + CoolUtil.formatMoney(str.length));
+			else
+				Eseq.p(Std.string(pos) + "/" + Std.string(str.length));
 			time = Timer.stamp();
 		}
 	}
@@ -435,6 +777,7 @@ class SongJson {
 	}
 
 	inline function nextChar() {
+		if (pos >= limit) return -1;
 		return StringTools.fastCodeAt(str, pos++);
 	}
 

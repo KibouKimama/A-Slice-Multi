@@ -623,7 +623,12 @@ class Song
 	public static function parseJSON(rawData:String, ?nameForError:String = null, ?convertTo:String = 'psych_v1'):SwagSong
 	{
 		var isOldVer:Vector<Bool> = new Vector(2);
-		var songJson:SwagSong = cast SongJson.parse(rawData);
+		var songJson:SwagSong = cast SongJson.parseParallel(rawData, 8);
+		#if debug
+		if (SongJson.lastParseMode == "parallel")
+			trace("[Song] Parsed " + SongJson.lastParseSections + " sections with " + SongJson.lastParseWorkers
+				+ " threads in " + SongJson.lastParseMilliseconds + " ms");
+		#end
 
 		if(Reflect.hasField(songJson, 'song'))
 		{
