@@ -1,0 +1,23 @@
+name: Windows build check
+on:
+  push:
+    branches: [multi-threaded-charts]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: krdlab/setup-haxe@master
+        with:
+          haxe-version: 4.3.6
+      - name: Initialize haxelib
+        run: haxelib newrepo
+      - name: Install project dependencies
+        shell: cmd
+        working-directory: setup
+        run: windows.bat
+      - name: Build Windows
+        run: haxelib run lime build windows

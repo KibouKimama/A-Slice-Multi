@@ -114,51 +114,80 @@ class Song
 			if(Reflect.hasField(songJson, 'player3')) Reflect.deleteField(songJson, 'player3');
 		}
 
-		if(songJson.events == null)
-		{
-			songJson.events = [];
-			for (secNum in 0...songJson.notes.length)
-			{
-				var sec:SwagSection = songJson.notes[secNum];
-
-				var i:Int = 0;
-				var notes:Array<Dynamic> = sec.sectionNotes;
-				var len:Int = notes.length;
-				while(i < len)
-				{
-					var note:Array<Dynamic> = notes[i];
-					if(note[1] < 0)
-					{
-						songJson.events.push([note[0], [[note[2], note[3], note[4]]]]);
-						notes.remove(note);
-						len = notes.length;
-					}
-					else i++;
-				}
-			}
-		}
-
 		var sectionsData:Array<SwagSection> = songJson.notes;
+		var extractEvents:Bool = songJson.events == null;
+		if(extractEvents) songJson.events = [];
 		if(sectionsData == null) return;
 
-		for (section in sectionsData)
+		// Each section owns its note array, so conversion can run independently.
+		// Event lists are merged on the main thread in chart order to preserve order.
+		var sectionEvents:Array<Array<Array<Dynamic>>> = null;
+		if(extractEvents)
 		{
-			var beats:Null<Float> = cast section.sectionBeats;
-			if (beats == null || Math.isNaN(beats))
-			{
-				section.sectionBeats = 4;
-				if(Reflect.hasField(section, 'lengthInSteps')) Reflect.deleteField(section, 'lengthInSteps');
-			}
-
-			for (note in section.sectionNotes)
-			{
-				var gottaHitNote:Bool = (note[1] < 4) ? section.mustHitSection : !section.mustHitSection;
-				note[1] = (note[1] % 4) + (gottaHitNote ? 0 : 4);
-
-				if(note[3] != null && !Std.isOfType(note[3], String) && !Std.isOfType(note[3], Array) && note[3].cmpSpam == null)
-					note[3] = Note.DEFAULT_NOTE_TYPES[note[3]]; //compatibility with Week 7 and 0.1-0.3 psych charts
-			}
+			sectionEvents = [];
+			sectionEvents.resize(sectionsData.length);
 		}
+
+		SongJson.beginLoadingItems("旧形式譜面を変換中", sectionsData.length, 8);
+		SongJson.parallelFor(sectionsData.length, 8, function(sectionIndex:Int)
+		{
+			var generatedEvents:Array<Array<Dynamic>> = convertSection(sectionsData[sectionIndex], extractEvents);
+			if(extractEvents) sectionEvents[sectionIndex] = generatedEvents;
+			SongJson.reportLoadingItem();
+		});
+		SongJson.completeLoadingWork();
+
+		if(extractEvents)
+		{
+			for (eventsInSection in sectionEvents)
+				if(eventsInSection != null)
+					for (event in eventsInSection)
+						songJson.events.push(event);
+		}
+	}
+
+	static function convertSection(section:SwagSection, extractEvents:Bool):Array<Array<Dynamic>>
+	{
+		var generatedEvents:Array<Array<Dynamic>> = extractEvents ? [] : null;
+		var beats:Null<Float> = cast section.sectionBeats;
+		if (beats == null || Math.isNaN(beats))
+		{
+			section.sectionBeats = 4;
+			if(Reflect.hasField(section, 'lengthInSteps')) Reflect.deleteField(section, 'lengthInSteps');
+		}
+
+		var notes:Array<Dynamic> = section.sectionNotes;
+		if(extractEvents)
+		{
+			// Compact in place instead of repeatedly removing from the middle of
+			// the array, which is quadratic for sections containing many events.
+			var readIndex:Int = 0;
+			var writeIndex:Int = 0;
+			var originalLength:Int = notes.length;
+			while(readIndex < originalLength)
+			{
+				var note:Array<Dynamic> = notes[readIndex];
+				if(note[1] < 0)
+					generatedEvents.push([note[0], [[note[2], note[3], note[4]]]]);
+				else
+				{
+					notes[writeIndex] = note;
+					writeIndex++;
+				}
+				readIndex++;
+			}
+			while(notes.length > writeIndex) notes.pop();
+		}
+
+		for (note in notes)
+		{
+			var gottaHitNote:Bool = (note[1] < 4) ? section.mustHitSection : !section.mustHitSection;
+			note[1] = (note[1] % 4) + (gottaHitNote ? 0 : 4);
+
+			if(note[3] != null && !Std.isOfType(note[3], String) && !Std.isOfType(note[3], Array) && note[3].cmpSpam == null)
+				note[3] = Note.DEFAULT_NOTE_TYPES[note[3]]; //compatibility with Week 7 and 0.1-0.3 psych charts
+		}
+		return generatedEvents;
 	}
 
 	public static var chartPath:String;
@@ -175,12 +204,35 @@ class Song
 		// prevent any saving errors by fixing the path on Windows (being the only OS to ever use backslashes instead of forward slashes for paths)
 		chartPath = chartPath.replace('/', '\\');
 		#end
+		SongJson.setLoadingPhase("ステージ情報を読み込み中");
 		StageData.loadDirectory(PlayState.SONG);
+		SongJson.finishLoading(true);
 		return PlayState.SONG;
 	}
 
 	static var _lastPath:String;
 	public static function getChart(jsonInput:String, ?folder:String):SwagSong
+	{
+		folder = folder ?? jsonInput;
+		SongJson.beginLoading(folder);
+		SongJson.setLoadingPhase("譜面ファイルを読み込み中");
+		try
+		{
+			var chart:SwagSong = getChartInternal(jsonInput, folder);
+			if (chart == null)
+				SongJson.finishLoading(false, "譜面データが見つかりません");
+			else
+				SongJson.finishLoading(true);
+			return chart;
+		}
+		catch (e:Dynamic)
+		{
+			SongJson.finishLoading(false, Std.string(e));
+			throw e;
+		}
+	}
+
+	static function getChartInternal(jsonInput:String, ?folder:String):SwagSong
 	{
 		if(folder == null) folder = jsonInput;
 		var rawData:String = null;
@@ -232,6 +284,7 @@ class Song
 
 		if(rawData == null) return null;
 
+		SongJson.setLoadingPhase("譜面JSONを解析中");
 		// Parse the base JSON file first (e.g., example.json)
 		var baseSong:SwagSong = parseJSON(rawData, jsonInput);
 
@@ -623,7 +676,10 @@ class Song
 	public static function parseJSON(rawData:String, ?nameForError:String = null, ?convertTo:String = 'psych_v1'):SwagSong
 	{
 		var isOldVer:Vector<Bool> = new Vector(2);
-		var songJson:SwagSong = cast SongJson.parse(rawData);
+		var songJson:SwagSong = cast SongJson.parseParallel(rawData, 8);
+		if (SongJson.lastParseMode == "parallel")
+			trace("[Song] Parsed " + SongJson.lastParseSections + " sections with " + SongJson.lastParseWorkers
+				+ " threads in " + Std.int(SongJson.lastParseMilliseconds) + " ms");
 
 		if(Reflect.hasField(songJson, 'song'))
 		{

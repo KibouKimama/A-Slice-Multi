@@ -286,6 +286,13 @@ class VisualsSettingsSubState extends BaseOptionsMenu
 			BOOL);
 		addOption(option);
 		option.onChange = onChangeFPSCounterHeight;
+
+		var option:Option = new Option('- Chart Loading Information',
+			'If checked, shows chart loading stage, progress, thread count, and the last load time below the FPS counter.',
+			'showLoadingInfo',
+			BOOL);
+		addOption(option);
+		option.onChange = onChangeFPSCounterHeight;
 		
 		var option:Option = new Option('FC - Update Rate',
 			"How fast will the FPS Counter Update?",

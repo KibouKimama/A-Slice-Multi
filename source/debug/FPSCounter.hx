@@ -1,6 +1,7 @@
 package debug;
 
 import flixel.input.keyboard.FlxKey;
+import backend.SongJson;
 import openfl.events.KeyboardEvent;
 import lime.ui.Window;
 import cpp.vm.Gc;
@@ -151,7 +152,12 @@ class FPSCounter extends TextField
 			fpsStr += '\n';
 		}
 
-		if (ClientPrefs.data.showOS) fpsStr += os;
+		if (ClientPrefs.data.showOS) fpsStr += os + '\n';
+
+		if (ClientPrefs.data.showLoadingInfo) {
+			var chartLoadingInfo:Null<String> = SongJson.getLoadingInfo();
+			if (chartLoadingInfo != null) fpsStr += chartLoadingInfo + '\n';
+		}
 
 		text = fpsStr;
 		if (Main.fpsBg != null) Main.fpsBg.updateSize();
