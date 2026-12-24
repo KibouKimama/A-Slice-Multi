@@ -80,15 +80,12 @@ class SongJson {
 		lastParseSections = sections.length;
 		if (sections.length < 2) return parseSingle(str, false, started);
 
-		var cpuCount:Int = hardwareThreads();
-		if (cpuCount < 1) cpuCount = 2;
-		var workerLimit:Int = Std.int(Math.min(7, Math.min(maxThreads - 1, cpuCount - 1)));
-		var workerCount:Int = Std.int(Math.min(workerLimit, sections.length));
-		if (workerCount < 2) return parseSingle(str, false, started);
+		var workerCount:Int = workerCountFor(maxThreads, sections.length);
+		if (workerCount < 1) return parseSingle(str, false, started);
 
 		var chunks:Array<Array<Int>> = partitionItems(sections, workerCount);
 		workerCount = chunks.length;
-		if (workerCount < 2) return parseSingle(str, false, started);
+		if (workerCount < 1) return parseSingle(str, false, started);
 
 		var parsed:Array<Array<Dynamic>> = [];
 		parsed.resize(workerCount);
@@ -173,6 +170,111 @@ class SongJson {
 	public static var lastParseChars:Int = 0;
 	public static var lastParseMilliseconds:Float = 0;
 	static inline var PARALLEL_MIN_CHART_SIZE:Int = 512 * 1024;
+
+	/**
+	 * Returns the number of background workers while reserving one thread for
+	 * the caller. maxThreads therefore describes the total CPU-thread budget.
+	 */
+	public static function workerCountFor(maxThreads:Int, taskCount:Int):Int {
+		#if cpp
+		if (maxThreads < 2 || taskCount < 2) return 0;
+		var cpuCount:Int = hardwareThreads();
+		if (cpuCount < 2) return 0;
+		var totalThreadLimit:Int = Std.int(Math.min(maxThreads, cpuCount));
+		return Std.int(Math.min(taskCount - 1, Math.min(7, totalThreadLimit - 1)));
+		#else
+		return 0;
+		#end
+	}
+
+	/**
+	 * Runs independent tasks across the caller and a bounded worker pool.
+	 * Results should be written to distinct indexes to preserve deterministic
+	 * ordering without contended writes.
+	 */
+	public static function parallelFor(count:Int, maxThreads:Int, task:Int->Void):Void {
+		if (count <= 0) return;
+
+		#if cpp
+		var workerCount:Int = workerCountFor(maxThreads, count);
+		if (workerCount > 0) {
+			var totalThreads:Int = workerCount + 1;
+			var pool:FixedThreadPool = null;
+			try {
+				pool = new FixedThreadPool(workerCount);
+			}
+			catch (e:Dynamic) {
+				for (i in 0...count) task(i);
+				return;
+			}
+
+			var completion:Lock = new Lock();
+			var launched:Array<Bool> = [];
+			launched.resize(workerCount);
+			var errors:Array<Dynamic> = [];
+			errors.resize(workerCount);
+
+			for (i in 0...workerCount) {
+				var workerIndex:Int = i;
+				try {
+					pool.run(function() {
+						try {
+							var taskIndex:Int = workerIndex + 1;
+							while (taskIndex < count) {
+								task(taskIndex);
+								taskIndex += totalThreads;
+							}
+						}
+						catch (e:Dynamic) {
+							errors[workerIndex] = e;
+						}
+						completion.release();
+					});
+					launched[workerIndex] = true;
+				}
+				catch (e:Dynamic) {
+					errors[workerIndex] = e;
+				}
+			}
+
+			var mainError:Dynamic = null;
+			try {
+				var taskIndex:Int = 0;
+				while (taskIndex < count) {
+					task(taskIndex);
+					taskIndex += totalThreads;
+				}
+			}
+			catch (e:Dynamic) {
+				mainError = e;
+			}
+
+			for (i in 0...workerCount)
+				if (launched[i]) completion.wait();
+
+			pool.shutdown();
+
+			// A failed queue submission leaves only that worker's strided tasks
+			// unclaimed. Run those on the caller after all submitted jobs finish.
+			for (i in 0...workerCount) {
+				if (!launched[i]) {
+					var taskIndex:Int = i + 1;
+					while (taskIndex < count) {
+						task(taskIndex);
+						taskIndex += totalThreads;
+					}
+				}
+			}
+
+			if (mainError != null) throw mainError;
+			for (error in errors)
+				if (error != null) throw error;
+			return;
+		}
+		#end
+
+		for (i in 0...count) task(i);
+	}
 
 	var str:String;
 	var pos:Int;
