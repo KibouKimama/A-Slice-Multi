@@ -117,6 +117,7 @@ import states.InitState;
         public var showMemory:Bool = true;
         public var showPeakMemory:Bool = true;
         public var showOS:Bool = true;
+        public var showLoadingInfo:Bool = false;
         public var fpsRate:Int = 60;
         public var pauseMusic:String = 'Tea Time';
         public var discordRPC:Bool = true;
