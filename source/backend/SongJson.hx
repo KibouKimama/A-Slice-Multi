@@ -66,8 +66,14 @@ class SongJson {
 		lastParseWorkers = 1;
 		lastParseSections = 0;
 		lastParseChars = str == null ? 0 : str.length;
+		beginParseProgress(lastParseChars);
+		setLoadingPhase("譜面構造を確認中");
 
-		if (str == null) return new SongJson(str, skipChart, log).doParse();
+		if (str == null) {
+			var emptyResult:Dynamic = new SongJson(str, skipChart, log).doParse();
+			completeParseProgress();
+			return emptyResult;
+		}
 
 		#if cpp
 		if (skipChart || str.length < PARALLEL_MIN_CHART_SIZE || maxThreads < 2)
@@ -82,6 +88,8 @@ class SongJson {
 
 		var workerCount:Int = workerCountFor(maxThreads, sections.length);
 		if (workerCount < 1) return parseSingle(str, false, started);
+		setLoadingPhase("譜面セクションを並列解析中");
+		setLoadingWorkers(workerCount + 1);
 
 		var chunks:Array<Array<Int>> = partitionItems(sections, workerCount);
 		workerCount = chunks.length;
@@ -147,6 +155,7 @@ class SongJson {
 				lastParseMode = "parallel";
 				lastParseWorkers = workerCount + 1;
 				lastParseMilliseconds = (Timer.stamp() - started) * 1000;
+				completeParseProgress();
 				#if debug
 				trace("[ChartParser] parallel: " + lastParseSections + " sections, " + lastParseWorkers
 					+ " threads, " + lastParseChars + " chars, " + lastParseMilliseconds + " ms");
@@ -170,6 +179,193 @@ class SongJson {
 	public static var lastParseChars:Int = 0;
 	public static var lastParseMilliseconds:Float = 0;
 	static inline var PARALLEL_MIN_CHART_SIZE:Int = 512 * 1024;
+
+	// Chart-loading diagnostics consumed by the FPS overlay.
+	public static var loadingActive:Bool = false;
+	public static var loadingPhase:String = "";
+	public static var loadingLabel:String = "";
+	public static var loadingBytes:Int = 0;
+	public static var loadingTotalBytes:Int = 0;
+	public static var loadingWorkers:Int = 1;
+	public static var loadingItemsDone:Int = 0;
+	public static var loadingItemsTotal:Int = 0;
+	public static var loadingSummary:String = "";
+	public static var loadingFinishedAt:Float = 0;
+	static var loadingStartedAt:Float = 0;
+	#if cpp
+	static var loadingMutex:Mutex = new Mutex();
+	#end
+
+	public static function beginLoading(label:String):Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		loadingActive = true;
+		loadingLabel = label == null || label.length == 0 ? "譜面" : label;
+		loadingPhase = "ファイルを確認中";
+		loadingBytes = 0;
+		loadingTotalBytes = 0;
+		loadingWorkers = 1;
+		loadingItemsDone = 0;
+		loadingItemsTotal = 0;
+		loadingSummary = "";
+		loadingStartedAt = Timer.stamp();
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function setLoadingPhase(phase:String):Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		loadingActive = true;
+		loadingPhase = phase;
+		loadingItemsDone = 0;
+		loadingItemsTotal = 0;
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function beginParseProgress(totalChars:Int):Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		loadingActive = true;
+		loadingPhase = "譜面JSONを解析中";
+		loadingBytes = 0;
+		loadingTotalBytes = totalChars;
+		loadingWorkers = 1;
+		loadingItemsDone = 0;
+		loadingItemsTotal = 0;
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function setLoadingWorkers(count:Int):Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		loadingWorkers = count < 1 ? 1 : count;
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function addLoadingBytes(count:Int):Void {
+		if (count <= 0) return;
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		if (loadingActive && loadingTotalBytes > 0)
+			loadingBytes = Std.int(Math.min(loadingTotalBytes, loadingBytes + count));
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function beginLoadingItems(phase:String, total:Int, maxThreads:Int):Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		loadingActive = true;
+		loadingPhase = phase;
+		loadingItemsDone = 0;
+		loadingItemsTotal = total;
+		loadingBytes = 0;
+		loadingTotalBytes = 0;
+		#if cpp
+		loadingMutex.release();
+		#end
+		setLoadingWorkers(workerCountFor(maxThreads, total) + 1);
+	}
+
+	public static function reportLoadingItem():Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		if (loadingActive && loadingItemsTotal > 0)
+			loadingItemsDone = Std.int(Math.min(loadingItemsTotal, loadingItemsDone + 1));
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function completeLoadingWork():Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		if (loadingItemsTotal > 0) loadingItemsDone = loadingItemsTotal;
+		loadingItemsTotal = 0;
+		loadingPhase = "譜面データを準備中";
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	static function completeParseProgress():Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		if (loadingTotalBytes > 0) loadingBytes = loadingTotalBytes;
+		loadingPhase = "JSON解析完了";
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function finishLoading(success:Bool, ?details:String = ""):Void {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		loadingActive = false;
+		loadingFinishedAt = Timer.stamp();
+		var elapsed:Float = loadingStartedAt > 0 ? loadingFinishedAt - loadingStartedAt : 0;
+		var threadText:String = loadingWorkers + "スレッド";
+		loadingSummary = (success ? "読込完了" : "読込失敗")
+			+ (loadingLabel.length > 0 ? " | " + loadingLabel : "")
+			+ " | " + threadText
+			+ (lastParseMilliseconds > 0 ? " | 解析 " + Std.int(lastParseMilliseconds) + " ms" : "")
+			+ (elapsed > 0 ? " | 合計 " + Std.int(elapsed * 1000) + " ms" : "")
+			+ (details != null && details.length > 0 ? " | " + details : "");
+		loadingPhase = success ? "完了" : "失敗";
+		#if cpp
+		loadingMutex.release();
+		#end
+	}
+
+	public static function getLoadingInfo():Null<String> {
+		#if cpp
+		loadingMutex.acquire();
+		#end
+		var active:Bool = loadingActive;
+		var label:String = loadingLabel;
+		var phase:String = loadingPhase;
+		var bytes:Int = loadingBytes;
+		var totalBytes:Int = loadingTotalBytes;
+		var workers:Int = loadingWorkers;
+		var done:Int = loadingItemsDone;
+		var totalItems:Int = loadingItemsTotal;
+		var summary:String = loadingSummary;
+		var finishedAt:Float = loadingFinishedAt;
+		#if cpp
+		loadingMutex.release();
+		#end
+
+		if (active) {
+			var progressText:String = "";
+			if (totalItems > 0)
+				progressText = " " + Std.int(done / totalItems * 100) + "%";
+			else if (totalBytes > 0)
+				progressText = " " + Std.int(bytes / totalBytes * 100) + "%";
+			return "譜面: " + label + " | " + phase + progressText + " | " + workers + "スレッド";
+		}
+		if (summary.length > 0 && Timer.stamp() - finishedAt <= 12)
+			return summary;
+		return null;
+	}
 
 	/**
 	 * Returns the number of background workers while reserving one thread for
@@ -280,12 +476,14 @@ class SongJson {
 	var pos:Int;
 	var limit:Int;
 	var time:Float = Timer.stamp();
+	var progressReportedPosition:Int = 0;
 	var skipNotes:Bool;
 	var showProgressOutput:Bool;
 
 	function new(str:String, ?skipNotes:Bool = false, ?showProgressOutput:Bool = true, ?start:Int = 0, ?end:Int = -1) {
 		this.str = str;
 		this.pos = start;
+		this.progressReportedPosition = start;
 		this.limit = end < 0 ? (str == null ? 0 : str.length) : end;
 		this.skipNotes = skipNotes;
 		this.showProgressOutput = showProgressOutput;
@@ -293,10 +491,14 @@ class SongJson {
 	}
 
 	static function parseSingle(str:String, skipNotes:Bool, started:Float):Dynamic {
-		var parsed:Dynamic = new SongJson(str, skipNotes, log).doParse();
+		beginParseProgress(str == null ? 0 : str.length);
+		setLoadingPhase("譜面JSONを単独解析中");
+		setLoadingWorkers(1);
+		var parsed = new SongJson(str, skipNotes, log).doParse();
 		lastParseMode = "single";
 		lastParseWorkers = 1;
 		lastParseMilliseconds = (Timer.stamp() - started) * 1000;
+		completeParseProgress();
 		return parsed;
 	}
 
@@ -710,15 +912,22 @@ class SongJson {
 
 	var progressTick:Int = 0;
 	function showProgress(force:Bool = false) {
-		if (!showProgressOutput) return;
-		// Only sample the timer periodically; this method is called from parser loops.
+		// Sample occasionally to keep progress reporting cheap in very large charts.
 		if (!force && ((++progressTick & 255) != 0)) return;
-		if (force || Timer.stamp() - time > 0.01) {
-			if (ClientPrefs.data.numberFormat)
-				Eseq.p(CoolUtil.formatMoney(pos) + "/" + CoolUtil.formatMoney(str.length));
-			else
-				Eseq.p(Std.string(pos) + "/" + Std.string(str.length));
-			time = Timer.stamp();
+		var now:Float = Timer.stamp();
+		if (force || now - time > 0.01) {
+			var advanced:Int = pos - progressReportedPosition;
+			if (advanced > 0) {
+				SongJson.addLoadingBytes(advanced);
+				progressReportedPosition = pos;
+			}
+			if (showProgressOutput) {
+				if (ClientPrefs.data.numberFormat)
+					Eseq.p(CoolUtil.formatMoney(pos) + "/" + CoolUtil.formatMoney(str.length));
+				else
+					Eseq.p(Std.string(pos) + "/" + Std.string(str.length));
+			}
+			time = now;
 		}
 	}
 
