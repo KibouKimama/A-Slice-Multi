@@ -128,11 +128,14 @@ class Song
 			sectionEvents.resize(sectionsData.length);
 		}
 
+		SongJson.beginLoadingItems("旧形式譜面を変換中", sectionsData.length, 8);
 		SongJson.parallelFor(sectionsData.length, 8, function(sectionIndex:Int)
 		{
 			var generatedEvents:Array<Array<Dynamic>> = convertSection(sectionsData[sectionIndex], extractEvents);
 			if(extractEvents) sectionEvents[sectionIndex] = generatedEvents;
+			SongJson.reportLoadingItem();
 		});
+		SongJson.completeLoadingWork();
 
 		if(extractEvents)
 		{
@@ -201,12 +204,35 @@ class Song
 		// prevent any saving errors by fixing the path on Windows (being the only OS to ever use backslashes instead of forward slashes for paths)
 		chartPath = chartPath.replace('/', '\\');
 		#end
+		SongJson.setLoadingPhase("ステージ情報を読み込み中");
 		StageData.loadDirectory(PlayState.SONG);
+		SongJson.finishLoading(true);
 		return PlayState.SONG;
 	}
 
 	static var _lastPath:String;
 	public static function getChart(jsonInput:String, ?folder:String):SwagSong
+	{
+		folder = folder ?? jsonInput;
+		SongJson.beginLoading(folder);
+		SongJson.setLoadingPhase("譜面ファイルを読み込み中");
+		try
+		{
+			var chart:SwagSong = getChartInternal(jsonInput, folder);
+			if (chart == null)
+				SongJson.finishLoading(false, "譜面データが見つかりません");
+			else
+				SongJson.finishLoading(true);
+			return chart;
+		}
+		catch (e:Dynamic)
+		{
+			SongJson.finishLoading(false, Std.string(e));
+			throw e;
+		}
+	}
+
+	static function getChartInternal(jsonInput:String, ?folder:String):SwagSong
 	{
 		if(folder == null) folder = jsonInput;
 		var rawData:String = null;
@@ -258,6 +284,7 @@ class Song
 
 		if(rawData == null) return null;
 
+		SongJson.setLoadingPhase("譜面JSONを解析中");
 		// Parse the base JSON file first (e.g., example.json)
 		var baseSong:SwagSong = parseJSON(rawData, jsonInput);
 
