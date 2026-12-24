@@ -209,6 +209,11 @@ class SongJson {
 		loadingItemsDone = 0;
 		loadingItemsTotal = 0;
 		loadingSummary = "";
+		lastParseMode = "single";
+		lastParseWorkers = 1;
+		lastParseSections = 0;
+		lastParseChars = 0;
+		lastParseMilliseconds = 0;
 		loadingStartedAt = Timer.stamp();
 		#if cpp
 		loadingMutex.release();
